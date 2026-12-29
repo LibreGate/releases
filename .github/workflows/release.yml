@@ -1,0 +1,347 @@
+name: Release LibreGate Connect
+
+# Builds a tag of the private LibreGate/desktop-app here: runners are free for public repositories.
+# desktop-app starts it with repository_dispatch when a v* tag is pushed.
+run-name: Release ${{ inputs.tag || github.event.client_payload.tag }}
+
+on:
+  repository_dispatch:
+    types: [release]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag in LibreGate/desktop-app, for example v1.0.0-beta.2
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_REPO: LibreGate/desktop-app
+  RELEASES_REPO: ${{ github.repository }}
+  TAG: ${{ inputs.tag || github.event.client_payload.tag }}
+  CARGO_INCREMENTAL: 0
+  RUST_BACKTRACE: short
+  HUSKY: 0
+
+concurrency:
+  group: release-${{ inputs.tag || github.event.client_payload.tag }}
+  cancel-in-progress: false
+
+jobs:
+  check_version:
+    name: Check tag against every version field
+    environment: release
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+    steps:
+      - name: Validate the tag
+        run: |
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$ ]]; then
+            echo "::error::Not a release tag"
+            exit 1
+          fi
+
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LibreGate/desktop-app
+          ref: refs/tags/${{ env.TAG }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      # Every later job builds this commit, even if the tag moves meanwhile.
+      - name: Pin the source commit
+        id: source
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Compare versions
+        run: |
+          TAG_REF="$TAG"
+          declare -A VERSIONS
+          VERSIONS[package.json]=$(jq -r .version package.json)
+          VERSIONS[src-tauri/tauri.conf.json]=$(jq -r .version src-tauri/tauri.conf.json)
+          VERSIONS[src-tauri/Cargo.toml]=$(awk '
+            /^\[/ { in_package = ($0 == "[package]"); next }
+            in_package && /^version *=/ { gsub(/^version *= *"|".*$/, ""); print; exit }
+          ' src-tauri/Cargo.toml)
+          VERSIONS[Cargo.lock]=$(awk '
+            $0 == "name = \"clash-verge\"" { getline; gsub(/^version *= *"|".*$/, ""); print; exit }
+          ' Cargo.lock)
+          failed=0
+          for file in package.json src-tauri/tauri.conf.json src-tauri/Cargo.toml Cargo.lock; do
+            echo "tag: $TAG_REF, $file: ${VERSIONS[$file]}"
+            if [[ "$TAG_REF" != "v${VERSIONS[$file]}" ]]; then
+              echo "::error::Tag $TAG_REF does not match the version in $file (${VERSIONS[$file]:-not found})"
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      - name: Require release notes
+        run: |
+          if ! grep -qxF "## $TAG" UPDATELOG.md; then
+            echo "::error::UPDATELOG.md has no section for $TAG"
+            exit 1
+          fi
+
+  prepare_release:
+    name: Prepare draft release
+    needs: [check_version]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    outputs:
+      release_id: ${{ steps.ensure.outputs.release_id }}
+    steps:
+      - name: Find or create the draft
+        id: ensure
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          PRERELEASE=false
+          case "${TAG#v}" in *-*) PRERELEASE=true ;; esac
+          existing=$(gh api "repos/$RELEASES_REPO/releases?per_page=100" \
+            --jq ".[] | select(.tag_name==\"$TAG\") | \"\(.id) \(.draft)\"" | head -1)
+          if [ -n "$existing" ]; then
+            old_id="${existing% *}"
+            is_draft="${existing#* }"
+            if [ "$is_draft" = "true" ]; then
+              gh api -X DELETE "repos/$RELEASES_REPO/releases/$old_id"
+              echo "dropped stale draft $old_id"
+            else
+              echo "::error::Release $TAG is already published. If its run failed later, use Re-run failed jobs there to finish the update manifests; otherwise bump the version"
+              exit 1
+            fi
+          fi
+          id=$(gh api -X POST "repos/$RELEASES_REPO/releases" \
+            -f tag_name="$TAG" \
+            -f name="LibreGate Connect $TAG" \
+            -f body="Черновик — наполняется сборкой." \
+            -F draft=true -F prerelease="$PRERELEASE" --jq .id)
+          echo "created draft $id"
+          echo "release_id=$id" >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Build ${{ matrix.target }}
+    needs: [check_version, prepare_release]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+
+    environment: release
+    permissions:
+      contents: write
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LibreGate/desktop-app
+          ref: ${{ needs.check_version.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@fa04a1451ff1842e2626ccb99004d0195b455a88
+        with:
+          toolchain: '1.95.0'
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          prefix-key: 'v1-rust-libregate'
+          key: 'rust-1.95.0-${{ matrix.os }}-${{ matrix.target }}'
+          cache-on-failure: true
+          workspaces: |
+            . -> target
+
+      - name: Install dependencies (ubuntu only)
+        if: matrix.os == 'ubuntu-22.04'
+        timeout-minutes: 20
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt="apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=30 -o APT::Update::Error-Mode=any"
+          mirrors=/etc/apt/apt-mirrors.txt
+          for attempt in 1 2 3; do
+            # the stock mirrors share one domain: when its names do not resolve, go through a mirror elsewhere
+            if [ -f "$mirrors" ] && ! timeout 10 getent hosts azure.archive.ubuntu.com > /dev/null; then
+              echo "the stock package mirror does not resolve, switching to another one"
+              printf 'https://mirrors.edge.kernel.org/ubuntu/\tpriority:1\nhttp://azure.archive.ubuntu.com/ubuntu/\tpriority:2\n' |
+                sudo tee "$mirrors" > /dev/null
+            fi
+            if sudo timeout -k 10 120 $apt update && sudo timeout -k 10 300 $apt install -y \
+              libxslt1.1 libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf; then
+              exit 0
+            fi
+            echo "attempt $attempt failed, next one in 15 s"
+            sudo dpkg --configure -a || true
+            sleep 15
+          done
+          exit 1
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+        name: Install pnpm
+        with:
+          run_install: false
+
+      - name: Install Node
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24.18.0'
+          cache: 'pnpm'
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install dependencies and verify release inputs
+        env:
+          LIBREGATE_VERIFY_RELEASE: '1'
+          LIBREGATE_RELEASE_INPUTS: ${{ vars.LIBREGATE_RELEASE_INPUTS }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run prebuild ${{ matrix.target }}
+
+      - name: Prepare Tauri signing configuration
+        env:
+          LIBREGATE_UPDATER_PUBLIC_KEY: ${{ vars.LIBREGATE_UPDATER_PUBLIC_KEY }}
+        run: node scripts/release-signing-config.mjs
+
+      - name: Tauri build
+        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1.0.0
+        env:
+          NODE_OPTIONS: '--max_old_space_size=4096'
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.LIBREGATE_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.LIBREGATE_UPDATER_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.prepare_release.outputs.release_id }}
+          tagName: ${{ env.TAG }}
+          updaterJsonPreferNsis: true
+          args: --target ${{ matrix.target }} --config src-tauri/tauri.release.generated.json
+
+      - name: Verify app bundle seal (macos only)
+        if: matrix.os == 'macos-latest'
+        run: |
+          app="target/${{ matrix.target }}/release/bundle/macos/LibreGate Connect.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+      - name: Portable bundle (windows only)
+        if: matrix.os == 'windows-latest'
+        run: pnpm portable ${{ matrix.target }}
+
+      - name: Upload portable to the release (windows only)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          shopt -s nullglob
+          files=(LibreGate.Connect_*_portable.zip)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "::error::portable zip not found"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            dup=$(gh api "repos/$RELEASES_REPO/releases/${{ needs.prepare_release.outputs.release_id }}/assets" \
+              --jq ".[] | select(.name==\"$f\") | .id")
+            for id in $dup; do
+              gh api -X DELETE "repos/$RELEASES_REPO/releases/assets/$id"
+              echo "removed previous $f ($id)"
+            done
+            gh api -X POST \
+              -H "Content-Type: application/zip" \
+              --input "$f" \
+              "https://uploads.github.com/repos/$RELEASES_REPO/releases/${{ needs.prepare_release.outputs.release_id }}/assets?name=$f" \
+              --jq .state
+            echo "uploaded $f"
+          done
+
+  # The build itself does not lint or test: publishing waits for Clippy Lint and
+  # Frontend Check of the same commit on desktop-app main. A commit whose checks
+  # never ran (not the tip of a push to main) is not published.
+  ci_green:
+    name: Wait for the checks of this commit
+    needs: [check_version]
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LibreGate/desktop-app
+          ref: ${{ needs.check_version.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      - name: Require Clippy Lint and Frontend Check to pass
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          SOURCE_SHA: ${{ needs.check_version.outputs.sha }}
+        run: GITHUB_REPOSITORY="$SOURCE_REPO" bash scripts/ci-green.sh "$SOURCE_SHA"
+
+  publish_release:
+    name: Publish the release and roll the updater tag
+    needs: [check_version, prepare_release, release, ci_green]
+    environment: release
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: LibreGate/desktop-app
+          ref: ${{ needs.check_version.outputs.sha }}
+          token: ${{ secrets.SOURCE_TOKEN }}
+          persist-credentials: false
+
+      # GPL-3.0: whoever gets the builds must be able to get their source, and desktop-app is private.
+      - name: Upload the source archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          name="LibreGate.Connect_${TAG#v}_source"
+          git archive --format=tar.gz --prefix="$name/" -o "$name.tar.gz" HEAD
+          gh release upload "$TAG" "$name.tar.gz" --repo "$RELEASES_REPO" --clobber
+
+      - name: Publish the draft as a release
+        id: publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RELEASE_TAG="$TAG"
+          RELEASE_ID="${{ needs.prepare_release.outputs.release_id }}"
+          echo "release tag: $RELEASE_TAG (id=$RELEASE_ID)"
+
+          VERSION="${RELEASE_TAG#v}"
+          bash scripts/release-assets.sh check "$RELEASE_ID"
+
+          PRERELEASE=false
+          case "$VERSION" in *-*) PRERELEASE=true ;; esac
+          NOTES=$(awk -v ver="## v$VERSION" '
+            $0 == ver { grab = 1; next }
+            /^## v/ || /^---/ { if (grab) exit }
+            grab { print }
+          ' UPDATELOG.md)
+          gh api -X PATCH "repos/$RELEASES_REPO/releases/$RELEASE_ID" \
+            -F draft=false -F prerelease="$PRERELEASE" -f body="$NOTES" --jq .html_url
+
+      - name: Roll latest.json into the updater release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          bash scripts/roll-update-manifest.sh \
+            "${{ needs.prepare_release.outputs.release_id }}" "${TAG#v}"
