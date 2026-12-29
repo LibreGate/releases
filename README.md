@@ -92,3 +92,5 @@ LibreGate Connect распространяется по лицензии [GPL-3.
 [Clod Clash](https://github.com/Mrvibecodic/clod-clash) и
 [Clash Verge Rev](https://github.com/clash-verge-rev/clash-verge-rev), подключение обеспечивают ядра
 [Clod Core](https://github.com/Mrvibecodic/clod-core) и [Mihomo](https://github.com/MetaCubeX/mihomo).
+
+Исходный код каждой версии приложен к её выпуску: файл с окончанием `_source.tar.gz`.
