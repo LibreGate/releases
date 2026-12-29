@@ -1,6 +1,6 @@
 name: Release LibreGate Connect
 
-# Builds a tag of the private LibreGate/desktop-app here: runners are free for public repositories.
+# Builds a tag of LibreGate/desktop-app here, next to the published releases.
 # desktop-app starts it with repository_dispatch when a v* tag is pushed.
 run-name: Release ${{ inputs.tag || github.event.client_payload.tag }}
 
@@ -48,7 +48,6 @@ jobs:
         with:
           repository: LibreGate/desktop-app
           ref: refs/tags/${{ env.TAG }}
-          token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
 
       # Every later job builds this commit, even if the tag moves meanwhile.
@@ -150,7 +149,6 @@ jobs:
         with:
           repository: LibreGate/desktop-app
           ref: ${{ needs.check_version.outputs.sha }}
-          token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
 
       - name: Install Rust
@@ -283,12 +281,11 @@ jobs:
         with:
           repository: LibreGate/desktop-app
           ref: ${{ needs.check_version.outputs.sha }}
-          token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
 
       - name: Require Clippy Lint and Frontend Check to pass
         env:
-          GH_TOKEN: ${{ secrets.SOURCE_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SOURCE_SHA: ${{ needs.check_version.outputs.sha }}
         run: GITHUB_REPOSITORY="$SOURCE_REPO" bash scripts/ci-green.sh "$SOURCE_SHA"
 
@@ -305,10 +302,9 @@ jobs:
         with:
           repository: LibreGate/desktop-app
           ref: ${{ needs.check_version.outputs.sha }}
-          token: ${{ secrets.SOURCE_TOKEN }}
           persist-credentials: false
 
-      # GPL-3.0: whoever gets the builds must be able to get their source, and desktop-app is private.
+      # GPL-3.0: whoever gets the builds must be able to get their source.
       - name: Upload the source archive
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
